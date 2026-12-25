@@ -1,0 +1,117 @@
+# name: test/sql/types/timestamp/timestamp_ns_day_boundary.test
+# description: TIMESTAMP_NS to DATE and TIME casts and date_trunc do not round into the next day
+# group: [timestamp]
+
+statement ok
+CREATE TABLE t AS SELECT * FROM (VALUES
+	(1, TIMESTAMP_NS '1999-12-31 23:59:59.9999996'),
+	(2, TIMESTAMP_NS '1999-12-31 23:59:59.9999994'),
+	(3, TIMESTAMP_NS '2000-01-01 00:00:00'),
+	(4, TIMESTAMP_NS '1959-12-31 23:59:59.9999996'),
+	(5, TIMESTAMP_NS '1960-01-01 00:00:00.0000004'),
+	(6, TIMESTAMP_NS '1969-12-31 23:59:59.999999999'),
+	(7, NULL),
+	(8, TIMESTAMP_NS '1677-09-21 00:12:43.145224194'),
+	(9, TIMESTAMP_NS '2262-04-11 23:47:16.854775806')
+) v(id, ts);
+
+# casts take the date and the time of day of the nanosecond value
+query III
+SELECT id, ts::DATE, ts::TIME FROM t ORDER BY id
+----
+1	1999-12-31	23:59:59.999999
+2	1999-12-31	23:59:59.999999
+3	2000-01-01	00:00:00
+4	1959-12-31	23:59:59.999999
+5	1960-01-01	00:00:00
+6	1969-12-31	23:59:59.999999
+7	NULL	NULL
+8	1677-09-21	00:12:43.145224
+9	2262-04-11	23:47:16.854775
+
+# the date agrees with the date parts and with comparisons (rows 8 and 9 leave the range in the comparisons)
+query I
+SELECT count(*) FROM t WHERE id < 8 AND ts IS NOT NULL AND (
+	day(ts) <> day(ts::DATE) OR (ts < ts::DATE + INTERVAL 1 DAY) IS NOT TRUE OR (ts >= ts::DATE) IS NOT TRUE)
+----
+0
+
+# filters on the cast
+query I
+SELECT id FROM t WHERE ts::DATE = DATE '1999-12-31' ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM t WHERE ts::DATE = DATE '2000-01-01' ORDER BY id
+----
+3
+
+query I
+SELECT id FROM t WHERE ts::DATE < DATE '1960-01-01' ORDER BY id
+----
+4
+8
+
+# date_trunc floors the nanoseconds and still returns a TIMESTAMP
+query IIIIII
+SELECT id, date_trunc('day', ts), date_trunc('year', ts), date_trunc('second', ts), date_trunc('millisecond', ts),
+	date_trunc('microsecond', ts)
+FROM t ORDER BY id
+----
+1	1999-12-31 00:00:00	1999-01-01 00:00:00	1999-12-31 23:59:59	1999-12-31 23:59:59.999	1999-12-31 23:59:59.999999
+2	1999-12-31 00:00:00	1999-01-01 00:00:00	1999-12-31 23:59:59	1999-12-31 23:59:59.999	1999-12-31 23:59:59.999999
+3	2000-01-01 00:00:00	2000-01-01 00:00:00	2000-01-01 00:00:00	2000-01-01 00:00:00	2000-01-01 00:00:00
+4	1959-12-31 00:00:00	1959-01-01 00:00:00	1959-12-31 23:59:59	1959-12-31 23:59:59.999	1959-12-31 23:59:59.999999
+5	1960-01-01 00:00:00	1960-01-01 00:00:00	1960-01-01 00:00:00	1960-01-01 00:00:00	1960-01-01 00:00:00
+6	1969-12-31 00:00:00	1969-01-01 00:00:00	1969-12-31 23:59:59	1969-12-31 23:59:59.999	1969-12-31 23:59:59.999999
+7	NULL	NULL	NULL	NULL	NULL
+8	1677-09-21 00:00:00	1677-01-01 00:00:00	1677-09-21 00:12:43	1677-09-21 00:12:43.145	1677-09-21 00:12:43.145224
+9	2262-04-11 00:00:00	2262-01-01 00:00:00	2262-04-11 23:47:16	2262-04-11 23:47:16.854	2262-04-11 23:47:16.854775
+
+query I
+SELECT count(*) FROM t WHERE id < 8 AND (date_trunc('day', ts) > ts OR date_trunc('second', ts) > ts)
+----
+0
+
+query I
+SELECT typeof(date_trunc('day', TIMESTAMP_NS '2000-01-01'))
+----
+TIMESTAMP
+
+# a part that is not constant
+query II
+SELECT id, date_trunc(p, ts) FROM t, (VALUES ('day'), ('minute')) p(p) WHERE id IN (1, 4) ORDER BY id, p
+----
+1	1999-12-31 00:00:00
+1	1999-12-31 23:59:00
+4	1959-12-31 00:00:00
+4	1959-12-31 23:59:00
+
+# infinite timestamps
+query IIIIII
+SELECT ts::DATE, TRY_CAST(ts AS TIME), date_trunc('day', ts), date_trunc('second', ts), date_trunc('year', ts),
+	date_trunc(p, ts)
+FROM (VALUES ('infinity'::TIMESTAMP_NS, 'day'), ('-infinity'::TIMESTAMP_NS, 'hour')) v(ts, p)
+----
+infinity	NULL	infinity	infinity	infinity	infinity
+-infinity	NULL	-infinity	-infinity	-infinity	-infinity
+
+statement error
+SELECT ('infinity'::TIMESTAMP_NS)::TIME
+----
+Conversion Error
+
+# rounding casts that lower the precision of the timestamp are unchanged
+query III
+SELECT ts::TIMESTAMP, ts::TIMESTAMP_MS, ts::TIMESTAMP_S FROM t WHERE id = 1
+----
+2000-01-01 00:00:00	2000-01-01 00:00:00	2000-01-01 00:00:00
+
+# date_trunc on the other timestamp types is unchanged
+query III
+SELECT date_trunc('day', TIMESTAMP '1999-12-31 23:59:59.999999'), date_trunc('day', TIMESTAMP_S '1999-12-31 23:59:59'),
+	date_trunc('day', TIMESTAMP_MS '1999-12-31 23:59:59.999')
+----
+1999-12-31 00:00:00	1999-12-31 00:00:00	1999-12-31 00:00:00

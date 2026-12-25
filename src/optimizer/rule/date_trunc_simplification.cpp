@@ -95,6 +95,14 @@ static unique_ptr<Expression> CopyColumnWithType(ExpressionRewriter &rewriter,
 	return column;
 }
 
+static bool FitsType(const Value &value, const LogicalType &type) {
+	if (value.IsNull()) {
+		return true;
+	}
+	auto cast_value = value.DefaultTryCastAs(type);
+	return cast_value && !cast_value->IsNull();
+}
+
 static bool IsAfterFirstYear(const Value &value) {
 	if (value.IsNull()) {
 		return true;
@@ -150,6 +158,11 @@ unique_ptr<Expression> DateTruncSimplificationRule::Apply(LogicalOperator &op, v
 	        .CanOverrideDefaultCast(rhs.GetReturnType(), column_part.GetReturnType()) ||
 	    CastFunctionSet::Get(rewriter.context).CanOverrideDefaultCast(column_part.GetReturnType(), return_type) ||
 	    !CreateTrunc(date_part, rhs, rhs.GetReturnType())) {
+		return nullptr;
+	}
+
+	// a constant outside the range of the column type would become a NULL bound
+	if (!FitsType(rhs.GetValue(), return_type)) {
 		return nullptr;
 	}
 
@@ -415,6 +428,10 @@ unique_ptr<Expression> DateTruncSimplificationRule::CreateTrunc(const BoundConst
 		if (!ExpressionExecutor::TryEvaluateScalar(rewriter.context, *trunc, result)) {
 			return nullptr;
 		}
+		// a bound outside the range of the column type
+		if (result.IsNull() && !rhs.GetValue().IsNull()) {
+			return nullptr;
+		}
 
 		return make_uniq<BoundConstantExpression>(result);
 	}
@@ -467,6 +484,10 @@ unique_ptr<Expression> DateTruncSimplificationRule::CreateTruncAdd(const BoundCo
 	if (trunc->IsFoldable()) {
 		Value result;
 		if (!ExpressionExecutor::TryEvaluateScalar(rewriter.context, *trunc, result)) {
+			return nullptr;
+		}
+		// a bound outside the range of the column type
+		if (result.IsNull() && !rhs.GetValue().IsNull()) {
 			return nullptr;
 		}
 

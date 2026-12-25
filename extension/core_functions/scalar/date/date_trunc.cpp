@@ -472,11 +472,7 @@ void DateTruncUnaryExecutor(DatePartSpecifier type, const Vector &left, Vector &
 }
 
 template <typename TA, typename TR>
-void DateTruncFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	D_ASSERT(args.ColumnCount() == 2);
-	const auto &part_arg = args.data[0];
-	const auto &date_arg = args.data[1];
-
+void DateTruncExecute(const Vector &part_arg, const Vector &date_arg, Vector &result) {
 	if (part_arg.GetVectorType() == VectorType::CONSTANT_VECTOR) {
 		// Common case of constant part.
 		if (ConstantVector::IsNull(part_arg)) {
@@ -487,6 +483,30 @@ void DateTruncFunction(DataChunk &args, ExpressionState &state, Vector &result) 
 	} else {
 		BinaryExecutor::ExecuteStandard<string_t, TA, TR, DateTruncBinaryOperator>(part_arg, date_arg, result);
 	}
+}
+
+template <typename TA, typename TR>
+void DateTruncFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	D_ASSERT(args.ColumnCount() == 2);
+	DateTruncExecute<TA, TR>(args.data[0], args.data[1], result);
+}
+
+// floor instead of rounding, so the value stays on its own day
+timestamp_t FloorTimestampNsToMicros(timestamp_ns_t input) {
+	if (!input.IsFinite()) {
+		return timestamp_t(input.value);
+	}
+	int64_t micros;
+	int64_t nanos;
+	Timestamp::SplitTime(input.value, Interval::NANOS_PER_MICRO, micros, nanos);
+	return timestamp_t(micros);
+}
+
+void DateTruncNsFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+	D_ASSERT(args.ColumnCount() == 2);
+	Vector micros(LogicalType::TIMESTAMP, args.size());
+	UnaryExecutor::Execute<timestamp_ns_t, timestamp_t>(args.data[1], micros, args.size(), FloorTimestampNsToMicros);
+	DateTruncExecute<timestamp_t, timestamp_t>(args.data[0], micros, result);
 }
 
 template <class TA, class TR, class OP>
@@ -612,6 +632,8 @@ ScalarFunctionSet DateTruncFun::GetFunctions() {
 	date_trunc.AddFunction(NamePartTimestampArguments(
 	    ScalarFunction({}, LogicalType::TIMESTAMP, DateTruncFunction<date_t, timestamp_t>, DateTruncBind),
 	    LogicalType::DATE));
+	date_trunc.AddFunction(NamePartTimestampArguments(ScalarFunction({}, LogicalType::TIMESTAMP, DateTruncNsFunction),
+	                                                  LogicalType::TIMESTAMP_NS));
 	date_trunc.AddFunction(NamePartTimestampArguments(
 	    ScalarFunction({}, LogicalType::INTERVAL, DateTruncFunction<interval_t, interval_t>), LogicalType::INTERVAL));
 	date_trunc.ApplyToFunctions([](ScalarFunction &func) {
