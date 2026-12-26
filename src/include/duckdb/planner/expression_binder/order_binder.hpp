@@ -38,6 +38,8 @@ public:
 	unique_ptr<Expression> CreateExtraReference(unique_ptr<ParsedExpression> expr);
 	//! The index of the projection that an expression refers to by alias or is equal to, if there is one
 	optional_idx TryGetProjection(const ParsedExpression &expr);
+	//! Whether an expression is equal to projected expressions at different positions
+	bool ProjectionIsAmbiguous(const ParsedExpression &expr);
 
 	//! Sets the query component, for error messages
 	void SetQueryComponent(string component = string());

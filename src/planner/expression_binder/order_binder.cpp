@@ -161,6 +161,15 @@ optional_idx OrderBinder::TryGetProjection(const ParsedExpression &expr) {
 	return FindProjection(copy);
 }
 
+bool OrderBinder::ProjectionIsAmbiguous(const ParsedExpression &expr) {
+	auto copy = expr.Copy();
+	for (auto &binder : binders) {
+		ExpressionBinder::QualifyColumnNames(binder.get(), copy);
+	}
+	auto entry = bind_state.projection_map.find(*copy);
+	return entry != bind_state.projection_map.end() && entry->second == DConstants::INVALID_INDEX;
+}
+
 unique_ptr<Expression> OrderBinder::Bind(unique_ptr<ParsedExpression> expr) {
 	// in the ORDER BY clause we do not bind children
 	// we bind ONLY to the select list
