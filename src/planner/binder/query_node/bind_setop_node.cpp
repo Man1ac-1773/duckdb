@@ -17,6 +17,9 @@
 #include "duckdb/planner/expression_binder/select_bind_state.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/common/enum_util.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/planner/expression_binder.hpp"
 
 namespace duckdb {
 
@@ -246,16 +249,19 @@ static void GatherSetOpBinders(vector<BoundStatement> &children, vector<shared_p
 	}
 }
 
-// whether an ORDER BY expression of a set operation can be resolved against the select lists of its leaves, or only
-// against the select list of its first leaf
-static bool SetOpProvidesOrderExpression(const ParsedExpression &expr, const QueryNode &node, bool first_leaf_only) {
+static const QueryNode &FirstLeaf(const QueryNode &node) {
+	if (node.type != QueryNodeType::SET_OPERATION_NODE) {
+		return node;
+	}
+	return FirstLeaf(*node.Cast<SetOperationNode>().children[0]);
+}
+
+// whether an ORDER BY expression of a set operation can be resolved against the select lists of its leaves
+static bool SetOpProvidesOrderExpression(const ParsedExpression &expr, const QueryNode &node) {
 	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
 		for (auto &child : node.Cast<SetOperationNode>().children) {
-			if (SetOpProvidesOrderExpression(expr, *child, first_leaf_only)) {
+			if (SetOpProvidesOrderExpression(expr, *child)) {
 				return true;
-			}
-			if (first_leaf_only) {
-				return false;
 			}
 		}
 		return false;
@@ -292,38 +298,98 @@ static bool HasStar(const ParsedExpression &expr) {
 	return has_star;
 }
 
+// how the ORDER BY and LIMIT BY expressions of a set operation are resolved, decided on the select lists as written
+struct SetOpModifierResolution {
+	// some expression is evaluated over the result, by binding SELECT * FROM (set operation) ORDER BY ...
+	bool needs_result = false;
+	// expressions that a leaf selects verbatim: they stay that column when the modifiers move to the result
+	vector<reference<const ParsedExpression>> by_position;
+	// expressions that only a later leaf selects: evaluated over the result if they can be, else they stay that column
+	vector<reference<const ParsedExpression>> later_leaf_matches;
+};
+
+static bool Contains(const vector<reference<const ParsedExpression>> &list, const ParsedExpression &expr) {
+	for (auto &entry : list) {
+		if (&entry.get() == &expr) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // ORDER BY and LIMIT BY expressions over the columns of a set operation (e.g. "ORDER BY col IS NULL, col") and
-// LIMIT BY * are evaluated over the result, by binding SELECT * FROM (set operation) ORDER BY ...
-// an expression that only a later leaf provides is added to later_leaf_matches: the caller evaluates it over the
-// result if it only refers to columns of the result, as their names come from the first leaf
-static bool SetOpModifiersNeedResult(const SetOperationNode &statement,
-                                     vector<reference<const ParsedExpression>> &later_leaf_matches) {
-	auto needs_result = [&](const ParsedExpression &expr) {
-		if (OrderExpressionIsSimple(expr) || SetOpProvidesOrderExpression(expr, statement, true)) {
-			return false;
+// LIMIT BY * are evaluated over the result
+static SetOpModifierResolution ResolveSetOpModifiers(const SetOperationNode &statement) {
+	SetOpModifierResolution resolution;
+	auto &first_leaf = FirstLeaf(statement);
+	auto classify = [&](const ParsedExpression &expr) {
+		if (OrderExpressionIsSimple(expr)) {
+			return;
 		}
-		if (SetOpProvidesOrderExpression(expr, statement, false)) {
-			later_leaf_matches.push_back(expr);
-			return false;
+		if (SetOpProvidesOrderExpression(expr, first_leaf)) {
+			resolution.by_position.push_back(expr);
+		} else if (SetOpProvidesOrderExpression(expr, statement)) {
+			resolution.later_leaf_matches.push_back(expr);
+		} else {
+			resolution.needs_result = true;
 		}
-		return true;
 	};
 	for (auto &modifier : statement.modifiers) {
 		if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
 			for (auto &order : modifier->Cast<OrderModifier>().orders) {
-				if (needs_result(*order.expression)) {
-					return true;
-				}
+				classify(*order.expression);
 			}
 		} else if (modifier->type == ResultModifierType::LIMIT_BY_MODIFIER) {
 			for (auto &target : modifier->Cast<LimitByModifier>().targets) {
-				if (HasStar(*target) || needs_result(*target)) {
-					return true;
+				if (HasStar(*target)) {
+					resolution.needs_result = true;
+				} else {
+					classify(*target);
 				}
 			}
 		}
 	}
-	return false;
+	return resolution;
+}
+
+// whether an expression computes one value per row: aggregates, window functions, subqueries and unnest need the
+// rows of the leaf that selects them
+static bool EvaluatesPerRow(ClientContext &context, const ParsedExpression &expr) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::SUBQUERY:
+	case ExpressionClass::WINDOW:
+	case ExpressionClass::LAMBDA:
+		return false;
+	case ExpressionClass::FUNCTION: {
+		auto &function = expr.Cast<FunctionExpression>();
+		if (ExpressionBinder::IsUnnestFunction(function.FunctionName())) {
+			return false;
+		}
+		// an aggregate, or a macro that can hide one
+		EntryLookupInfo lookup(CatalogType::SCALAR_FUNCTION_ENTRY, function.GetQualifiedName());
+		auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
+		if (!entry || entry->type != CatalogType::SCALAR_FUNCTION_ENTRY) {
+			return false;
+		}
+		break;
+	}
+	default:
+		break;
+	}
+	bool per_row = true;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		if (per_row && !EvaluatesPerRow(context, child)) {
+			per_row = false;
+		}
+	});
+	return per_row;
+}
+
+static bool HasColumnRef(const ParsedExpression &expr) {
+	bool has_column = false;
+	ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(
+	    expr, [&](const ColumnRefExpression &) { has_column = true; });
+	return has_column;
 }
 
 // whether an expression only refers to columns of the result of the set operation, by their name
@@ -340,7 +406,15 @@ static bool OnlyResultColumns(const ParsedExpression &expr, const vector<Identif
 // an expression that the set operation resolves to one of its columns becomes the position of that column, which
 // means the same over the result of the set operation
 static void ReplaceByPosition(OrderBinder &order_binder, const vector<Identifier> &names,
-                              unique_ptr<ParsedExpression> &expr) {
+                              const SetOpModifierResolution &resolution, unique_ptr<ParsedExpression> &expr) {
+	if (Contains(resolution.by_position, *expr)) {
+		// a leaf selects it: an ambiguous position is evaluated over the result
+		auto index = order_binder.TryGetProjection(*expr);
+		if (index.IsValid()) {
+			expr = make_uniq<PositionalReferenceExpression>(index.GetIndex() + 1);
+		}
+		return;
+	}
 	if (HasStar(*expr)) {
 		// expands to the columns of the result
 		return;
@@ -355,7 +429,7 @@ static void ReplaceByPosition(OrderBinder &order_binder, const vector<Identifier
 	case ExpressionClass::COLLATE: {
 		// the collation applies to the position of its child
 		auto &child = expr->Cast<CollateExpression>().ChildMutable();
-		ReplaceByPosition(order_binder, names, child);
+		ReplaceByPosition(order_binder, names, resolution, child);
 		if (child->GetExpressionClass() == ExpressionClass::POSITIONAL_REFERENCE || OnlyResultColumns(*child, names)) {
 			return;
 		}
@@ -376,6 +450,7 @@ static void ReplaceByPosition(OrderBinder &order_binder, const vector<Identifier
 
 // the ORDER BY and LIMIT clauses move to a SELECT * over the result, the caller sets its FROM clause
 static unique_ptr<SelectNode> MoveSetOpModifiersToResult(OrderBinder &order_binder, const vector<Identifier> &names,
+                                                         const SetOpModifierResolution &resolution,
                                                          SetOperationNode &statement) {
 	auto outer = make_uniq<SelectNode>();
 	outer->select_list.push_back(make_uniq<StarExpression>());
@@ -387,11 +462,11 @@ static unique_ptr<SelectNode> MoveSetOpModifiersToResult(OrderBinder &order_bind
 		}
 		if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
 			for (auto &order : modifier->Cast<OrderModifier>().orders) {
-				ReplaceByPosition(order_binder, names, order.expression);
+				ReplaceByPosition(order_binder, names, resolution, order.expression);
 			}
 		} else if (modifier->type == ResultModifierType::LIMIT_BY_MODIFIER) {
 			for (auto &target : modifier->Cast<LimitByModifier>().targets) {
-				ReplaceByPosition(order_binder, names, target);
+				ReplaceByPosition(order_binder, names, resolution, target);
 			}
 		}
 		outer->modifiers.push_back(std::move(modifier));
@@ -402,8 +477,7 @@ static unique_ptr<SelectNode> MoveSetOpModifiersToResult(OrderBinder &order_bind
 
 BoundStatement Binder::BindNode(SetOperationNode &statement) {
 	// looks at the select lists as they are written: binding the children qualifies their column names
-	vector<reference<const ParsedExpression>> later_leaf_matches;
-	auto modifiers_need_result = SetOpModifiersNeedResult(statement, later_leaf_matches);
+	auto resolution = ResolveSetOpModifiers(statement);
 	BoundSetOperationNode result;
 	result.setop_type = statement.setop_type;
 	result.setop_all = statement.setop_all;
@@ -468,9 +542,14 @@ BoundStatement Binder::BindNode(SetOperationNode &statement) {
 		}
 	}
 
-	for (auto &expr : later_leaf_matches) {
-		if (OnlyResultColumns(expr.get(), result.names)) {
-			modifiers_need_result = true;
+	// the result names come from the first leaf, so an expression over them that only a later leaf selects means
+	// the value over the result. UNION BY NAME takes its names from every leaf, so there the leaf column is kept
+	for (auto &expr : resolution.later_leaf_matches) {
+		if (result.setop_type != SetOperationType::UNION_BY_NAME && HasColumnRef(expr.get()) &&
+		    OnlyResultColumns(expr.get(), result.names) && EvaluatesPerRow(context, expr.get())) {
+			resolution.needs_result = true;
+		} else {
+			resolution.by_position.push_back(expr);
 		}
 	}
 
@@ -484,8 +563,8 @@ BoundStatement Binder::BindNode(SetOperationNode &statement) {
 
 		// now we perform the actual resolution of the ORDER BY/DISTINCT expressions
 		OrderBinder order_binder(binders, bind_state);
-		if (modifiers_need_result) {
-			result_select = MoveSetOpModifiersToResult(order_binder, result.names, statement);
+		if (resolution.needs_result) {
+			result_select = MoveSetOpModifiersToResult(order_binder, result.names, resolution, statement);
 		}
 		PrepareModifiers(order_binder, statement, result);
 	}
@@ -506,14 +585,19 @@ BoundStatement Binder::BindNode(SetOperationNode &statement) {
 	// bind SELECT * FROM (set operation) ORDER BY ... over the set operation that is already bound
 	// the columns keep their names, a binding renames duplicates
 	auto names = result_statement.names;
+	// a set operation around this one still looks up the select lists of the leaves
+	auto extra_info = std::move(result_statement.extra_info);
 	auto result_binder = Binder::CreateBinder(context, this);
 	result_binder->bind_context.AddGenericBinding(
 	    result_statement.plan->GetRootIndex(), Identifier("unnamed_subquery"),
 	    BindContext::AliasColumnNames(Identifier("unnamed_subquery"), names, vector<Identifier>()),
 	    result_statement.types);
 	result_select->from_table = make_uniq<BoundRefWrapper>(std::move(result_statement), std::move(result_binder));
-	auto bound_select = BindNode(*result_select);
+	auto select_binder = Binder::CreateBinder(context, this);
+	auto bound_select = select_binder->BindNode(*result_select);
+	MoveCorrelatedExpressions(*select_binder);
 	bound_select.names = std::move(names);
+	bound_select.extra_info = std::move(extra_info);
 	return bound_select;
 }
 
